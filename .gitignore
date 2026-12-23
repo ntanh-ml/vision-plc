@@ -1,0 +1,30 @@
+# Python bytecode and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# Pytest & Jupyter
+.pytest_cache/
+.ipynb_checkpoints/
+
+# Heavy local artifacts (default ./work/, or $VISION_PLC_WORK)
+datasets/
+runs/
+weights/
+*.pt
+*.pth
+*.onnx
+*.engine
+*.tflite
+
+# Logs and temporary files
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+
+# Default work folder for datasets / runs / weights
+work/

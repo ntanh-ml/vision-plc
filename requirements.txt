@@ -1,0 +1,13 @@
+# vision-plc — pinned versions from the working environment (Python 3.12.14, Windows, 2026-12-09).
+# PyTorch CUDA 12.6 build (supports Pascal GPUs such as GTX 1080 Ti). Install it first:
+#   pip install torch==2.8.0 torchvision==0.23.0 --index-url https://download.pytorch.org/whl/cu126
+# CPU-only machines can use the same versions from PyPI instead (drop the "+cu126" suffix).
+torch==2.8.0
+torchvision==0.23.0
+ultralytics==8.4.231
+opencv-python==5.1.0.95
+pymodbus==3.16.3
+numpy==2.5.4
+matplotlib==3.11.2
+pillow==13.0.0
+pytest==9.2.0

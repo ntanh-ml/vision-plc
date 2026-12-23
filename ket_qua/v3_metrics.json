@@ -1,0 +1,31 @@
+{
+ "model": "yolo11n.pt",
+ "epochs": 60,
+ "imgsz": 320,
+ "seed": 0,
+ "device": "0",
+ "train_minutes": 4.9,
+ "val_images": 200,
+ "mAP50": 1.0,
+ "mAP50_95": 1.0,
+ "precision": 0.9996,
+ "recall": 1.0,
+ "per_class": {
+  "ok": {
+   "precision": 0.9996,
+   "recall": 1.0,
+   "mAP50": 1.0,
+   "mAP50_95": 1.0
+  },
+  "ng": {
+   "precision": 0.9996,
+   "recall": 1.0,
+   "mAP50": 1.0,
+   "mAP50_95": 1.0
+  }
+ },
+ "inference_ms_median_100": {
+  "gpu": 13.21,
+  "cpu": 23.34
+ }
+}

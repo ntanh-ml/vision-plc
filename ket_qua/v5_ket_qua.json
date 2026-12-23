@@ -1,0 +1,21 @@
+{
+ "mode": "yolo",
+ "model": "runs/v3/weights/best.pt",
+ "device": "0",
+ "products": 500,
+ "seed": 3030,
+ "ng_truth": 253,
+ "model_accuracy": 1.0,
+ "correct_reject": 253,
+ "false_reject": 0,
+ "missed_ng": 0,
+ "plc_ok": 247,
+ "plc_ng": 253,
+ "pusher_fires": 253,
+ "latency_ms_image_to_register": {
+  "p50": 39.35,
+  "p95": 46.09,
+  "max": 138.51
+ },
+ "run_s": 252.0
+}
