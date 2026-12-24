@@ -1,0 +1,31 @@
+{
+ "mode": "yolo",
+ "model": "runs/v3/weights/best.pt",
+ "device": "0",
+ "products": 500,
+ "seed": 3030,
+ "ng_truth": 253,
+ "model_accuracy": 1.0,
+ "correct_reject": 253,
+ "false_reject": 0,
+ "missed_ng": 0,
+ "plc_ok": 247,
+ "plc_ng": 253,
+ "pusher_fires": 253,
+ "push_position_error_pulses": {
+  "max_abs": 0,
+  "median": 0
+ },
+ "wrong_bottle_pushes": 0,
+ "no_result": 0,
+ "late_results": 0,
+ "ignored_results": 0,
+ "added_delay_ms": 0.0,
+ "latency_ms_image_to_register": {
+  "p50": 43.5,
+  "p95": 47.25,
+  "max": 267.12
+ },
+ "ack_missing": 0,
+ "run_s": 252.3
+}

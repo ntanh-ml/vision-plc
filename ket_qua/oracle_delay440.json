@@ -1,0 +1,31 @@
+{
+ "mode": "oracle",
+ "model": null,
+ "device": null,
+ "products": 40,
+ "seed": 3030,
+ "ng_truth": 22,
+ "model_accuracy": 1.0,
+ "correct_reject": 22,
+ "false_reject": 0,
+ "missed_ng": 0,
+ "plc_ok": 18,
+ "plc_ng": 22,
+ "pusher_fires": 22,
+ "push_position_error_pulses": {
+  "max_abs": 0,
+  "median": 0.0
+ },
+ "wrong_bottle_pushes": 0,
+ "no_result": 0,
+ "late_results": 0,
+ "ignored_results": 0,
+ "added_delay_ms": 440.0,
+ "latency_ms_image_to_register": {
+  "p50": 441.82,
+  "p95": 443.16,
+  "max": 446.51
+ },
+ "ack_missing": 0,
+ "run_s": 22.2
+}

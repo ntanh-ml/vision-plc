@@ -11,7 +11,7 @@ import plc_gia_lap as P  # noqa: E402
 
 def run_line(verdicts: list[bool], extra_scans: int = 400) -> P.PlcLogic:
     """Drive the logic like a vision client: on every photo-sensor rising edge, write the next verdict (True = NG)."""
-    plc = P.PlcLogic()
+    plc = P.PlcLogic(max_products=len(verdicts))
     plc.co[P.CO_RUN] = 1
     prev, k = 0, 0
     max_scans = P.CAM_FIRST + P.PITCH * len(verdicts) + P.CAM_TO_PUSH + extra_scans
@@ -60,33 +60,42 @@ def test_two_ng_back_to_back():
 
 
 def test_shift_register_mask_while_on_conveyor():
-    plc = P.PlcLogic()
+    plc = P.PlcLogic(max_products=3)
     plc.co[P.CO_RUN] = 1
     verdicts, prev, k, masks = [True, False, True], 0, 0, []
     for _ in range(P.CAM_FIRST + P.PITCH * 3):
         plc.scan()
         if plc.co[P.CO_PHOTO] and not prev and k < 3:
             k += 1
-            plc.hr[P.HR_PID], plc.co[P.CO_REJECT_NG], plc.co[P.CO_VALID] = k, int(verdicts[k - 1]), 1
+            ng = verdicts[k - 1]
+            plc.hr[P.HR_PID], plc.hr[P.HR_RESULT] = k, P.RESULT_NG if ng else P.RESULT_OK
+            plc.co[P.CO_REJECT_NG], plc.co[P.CO_VALID] = int(ng), 1
         prev = plc.co[P.CO_PHOTO]
         masks.append(plc.hr[P.HR_SHIFT])
     assert masks[-1] == 0b101          # newest (bit 0) NG, middle OK, oldest NG
 
 
 def test_modbus_round_trip():
-    """Server + real Modbus TCP client on localhost: write a verdict, PLC acknowledges it."""
+    """Server + real Modbus TCP client on localhost: read the product id at the camera, write a verdict for it,
+    PLC acknowledges it. The registers added later are readable, the client-only write rule still holds."""
     from pymodbus.client import AsyncModbusTcpClient
 
     async def main():
-        logic = P.PlcLogic()
+        logic = P.PlcLogic(max_products=1)
         srv = asyncio.create_task(P.run_server("127.0.0.1", 5029, logic))
         await asyncio.sleep(0.6)
         cli = AsyncModbusTcpClient("127.0.0.1", port=5029)
         await cli.connect()
         await cli.write_coil(P.CO_RUN, True)
-        await cli.write_registers(P.HR_PID, [7, P.RESULT_NG])
+        for _ in range(200):
+            if (await cli.read_coils(P.CO_PHOTO, count=1)).bits[0]:
+                break
+            await asyncio.sleep(0.005)
+        pid = (await cli.read_holding_registers(P.HR_CAM_PID, count=1)).registers[0]
+        await cli.write_registers(P.HR_PID, [pid, P.RESULT_NG])
         await cli.write_coil(P.CO_REJECT_NG, True)
         await cli.write_coil(P.CO_VALID, True)
+        await cli.write_register(P.HR_CAM_PID, 999)      # PLC-owned: must have no effect
         await asyncio.sleep(0.3)
         hr = (await cli.read_holding_registers(0, count=P.N_HR)).registers
         co = (await cli.read_coils(0, count=P.N_CO)).bits
@@ -95,6 +104,6 @@ def test_modbus_round_trip():
         return hr, co, logic
 
     hr, co, logic = asyncio.run(main())
-    assert hr[P.HR_ACK] == 7 and hr[P.HR_PLC_HB] > 0 and hr[P.HR_ENC] > 0
+    assert hr[P.HR_CAM_PID] == 1 and hr[P.HR_ACK] == 1 and hr[P.HR_PLC_HB] > 0 and hr[P.HR_ENC] > 0
     assert co[P.CO_READY] and not co[P.CO_VALID]
     assert hr[P.HR_SHIFT] & 1 and len(logic.queue) == 1 and logic.queue[0].ng

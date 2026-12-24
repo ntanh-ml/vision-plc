@@ -2,16 +2,22 @@
 
 Everything runs in one process on localhost:
   * the simulated PLC (plc_gia_lap.run_server) on 127.0.0.1:<port>, scanning every 10 ms;
-  * a vision client that polls the PLC photo sensor; on each rising edge it takes the next product
-    image, runs the detector in a worker thread, and writes product id + verdict + strobe over Modbus TCP.
+  * a vision client that polls the PLC photo sensor; when it is on and the PLC shows a new product id,
+    the client runs the detector on that product's image in a worker thread, and writes
+    product id + verdict + strobe over Modbus TCP.
 
 Products are NEW synthetic images (single bottle, seed different from the training set), so the
 ground truth of every product is known and the result can be scored:
   correct reject = NG product pushed, false reject = OK product pushed, missed = NG product not pushed.
+A push is credited to the bottle that is in front of the pusher at that encoder value, not to the
+product id the PLC had in mind; more than half a pitch away from every bottle, it hits the empty belt
+and is credited to none. The position error is
+  encoder at the push - encoder at the photo sensor - CAM_TO_PUSH   (pulses; + = too late).
 
 Usage:
   python chay_demo.py --n 500                 # uses ./work/runs/v3/weights/best.pt (or $VISION_PLC_WORK/...)
   python chay_demo.py --oracle --n 40          # plumbing test without a model (verdict = ground truth)
+  python chay_demo.py --oracle --n 40 --delay-ms 140   # same, every verdict 140 ms later: pushes must not move
 """
 from __future__ import annotations
 
@@ -19,6 +25,7 @@ import argparse
 import asyncio
 import json
 import os
+import socket
 import statistics
 import time
 from pathlib import Path
@@ -91,12 +98,44 @@ def panel(frame: np.ndarray, boxes: list, logic: P.PlcLogic, pid: int, verdict: 
     return canvas
 
 
+def score_pushes(sensor_log: list[tuple[int, int]], fire_log: list[tuple[int, int]]) -> dict:
+    """Positions of all pushes. Both logs hold (product id, 16-bit encoder value); differences are signed 16-bit,
+    so a run must stay shorter than one encoder turn (MAX_PRODUCTS)."""
+    def diff(a: int, b: int) -> int:
+        return (a - b + 0x8000) % 0x10000 - 0x8000
+
+    seen = dict(sensor_log)
+    errors = [diff(enc, seen[pid]) - P.CAM_TO_PUSH for pid, enc in fire_log]
+    at_pusher = []
+    for _, enc in fire_log:
+        distance, pid = min((abs(diff(enc, seen_enc) - P.CAM_TO_PUSH), p) for p, seen_enc in sensor_log)
+        at_pusher.append(pid if distance <= P.PITCH / 2 else None)
+    return {
+        "at_pusher": at_pusher,                          # the bottle in front of the pusher at each push; None = empty belt
+        "wrong_bottle": sum(1 for (pid, _), real in zip(fire_log, at_pusher) if pid != real),
+        "error_max_abs": max(map(abs, errors)) if errors else None,
+        "error_median": statistics.median(errors) if errors else None,
+    }
+
+
+ACK_TIMEOUT_S = 0.2  # the simulated PLC scans every 10 ms
+MAX_PRODUCTS = 1300  # 65536 encoder pulses / 50 per product: beyond this two bottles share an encoder value
+
+
+def port_in_use(port: int) -> bool:
+    with socket.socket() as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
 async def main(a) -> dict:
     from pymodbus.client import AsyncModbusTcpClient
 
+    if port_in_use(a.port):     # otherwise the demo would talk to that program and wait forever
+        raise SystemExit(f"Port {a.port} is already used by another program. Close it, or add: --port {a.port + 1}")
     products = make_products(a.n, a.seed)
     det = Detector(None if a.oracle else a.model, a.device)
-    logic = P.PlcLogic()
+    logic = P.PlcLogic(max_products=a.n)
     srv = asyncio.create_task(P.run_server("127.0.0.1", a.port, logic))
     await asyncio.sleep(0.6)
     cli = AsyncModbusTcpClient("127.0.0.1", port=a.port)
@@ -110,29 +149,40 @@ async def main(a) -> dict:
         Path(a.video).parent.mkdir(parents=True, exist_ok=True)
         vw = cv2.VideoWriter(a.video, cv2.VideoWriter_fourcc(*"mp4v"), 20, (960, 540))
     t_start = time.perf_counter()
-    lat, verdicts, prev, k, last = [], [], 0, 0, (products[0][0], [], 0, None)
+    lat, k, last = [], 0, (products[0][0], [], 0, None)
+    verdicts: dict[int, bool] = {}
+    ack_missing: list[int] = []
     next_frame = t_start
-    while k < a.n:
+    while k < a.n and logic.hr[P.HR_TOTAL] < a.n:        # second condition: the last product was missed
         co = (await cli.read_coils(0, count=P.N_CO)).bits
         photo = int(co[P.CO_PHOTO])
-        if photo and not prev:
-            img, truth = products[k]
-            k += 1
+        pid = (await cli.read_holding_registers(P.HR_CAM_PID, count=1)).registers[0] if photo else k
+        if pid != k:                                         # a new product (not only an edge: a slow result can hide it)
+            k = pid
+            img, truth = products[k - 1]
             t0 = time.perf_counter()
             is_ng, boxes = await asyncio.to_thread(det, img, truth)
-            await cli.write_registers(P.HR_PID, [k & 0xFFFF, P.RESULT_NG if is_ng else P.RESULT_OK])
+            if a.delay_ms:
+                await asyncio.to_thread(time.sleep, a.delay_ms / 1000)     # asyncio.sleep can end ~15 ms early on Windows
+            await cli.write_registers(P.HR_PID, [k, P.RESULT_NG if is_ng else P.RESULT_OK])
             await cli.write_coil(P.CO_REJECT_NG, is_ng)
             await cli.write_coil(P.CO_VALID, True)
             lat.append((time.perf_counter() - t0) * 1000)
-            verdicts.append(is_ng)
+            # handshake: wait until the PLC echoes the product id (HR_ACK); not part of the latency above
+            t_ack = time.perf_counter()
+            while (await cli.read_holding_registers(P.HR_ACK, count=1)).registers[0] != k:
+                if time.perf_counter() - t_ack > ACK_TIMEOUT_S:
+                    ack_missing.append(k)
+                    break
+                await asyncio.sleep(0.002)
+            verdicts[k] = is_ng
             last = (img, boxes, k, is_ng)
-        prev = photo
         if vw is not None and time.perf_counter() >= next_frame and time.perf_counter() - t_start < a.video_s:
             vw.write(panel(last[0], last[1], logic, last[2], last[3]))
             next_frame += 0.05
         await asyncio.sleep(0.005)
-    # let the last products reach the pusher
-    while logic.queue:
+    # let the last products reach the pusher (the simulated infeed stops after n products)
+    while logic.hr[P.HR_TOTAL] < a.n:
         await asyncio.sleep(0.05)
     await asyncio.sleep(0.2)
     if vw is not None:
@@ -141,11 +191,12 @@ async def main(a) -> dict:
     srv.cancel()
 
     truth = [ng for _, ng in products]
-    pushed = {pid for pid, _ in logic.fire_log}
+    pos = score_pushes(logic.sensor_log, logic.fire_log)
+    pushed = set(pos["at_pusher"])
     correct = sum(1 for i, t in enumerate(truth) if t and (i + 1) in pushed)
     false_rej = sum(1 for i, t in enumerate(truth) if not t and (i + 1) in pushed)
     missed = sum(1 for i, t in enumerate(truth) if t and (i + 1) not in pushed)
-    model_ok = sum(1 for v, t in zip(verdicts, truth) if v == t)
+    model_ok = sum(1 for i, t in enumerate(truth) if verdicts.get(i + 1) == t)
     lat_sorted = sorted(lat)
     res = {
         "mode": "oracle" if a.oracle else "yolo", "model": None if a.oracle else a.model, "device": a.device,
@@ -153,10 +204,15 @@ async def main(a) -> dict:
         "model_accuracy": round(model_ok / a.n, 4),
         "correct_reject": correct, "false_reject": false_rej, "missed_ng": missed,
         "plc_ok": logic.hr[P.HR_OK], "plc_ng": logic.hr[P.HR_NG], "pusher_fires": logic.hr[P.HR_FIRE],
+        "push_position_error_pulses": {"max_abs": pos["error_max_abs"], "median": pos["error_median"]},
+        "wrong_bottle_pushes": pos["wrong_bottle"],
+        "no_result": logic.hr[P.HR_NO_RESULT], "late_results": logic.hr[P.HR_LATE], "ignored_results": logic.hr[P.HR_IGNORED],
+        "added_delay_ms": a.delay_ms,
         "latency_ms_image_to_register": {
             "p50": round(statistics.median(lat), 2),
             "p95": round(lat_sorted[int(0.95 * (len(lat) - 1))], 2),
             "max": round(max(lat), 2)},
+        "ack_missing": len(ack_missing),
         "run_s": round(time.perf_counter() - t_start, 1),
     }
     return res
@@ -167,6 +223,8 @@ if __name__ == "__main__":
     ap.add_argument("--model", default=str(Path(os.environ.get("VISION_PLC_WORK", Path(__file__).resolve().parent / "work")) / "runs/v3/weights/best.pt"))
     ap.add_argument("--device", default=None, help="e.g. 0 for GPU, cpu")
     ap.add_argument("--oracle", action="store_true", help="skip the model, use ground truth (plumbing test)")
+    ap.add_argument("--delay-ms", type=float, default=0.0, help="extra delay before every verdict is written; the client handles one bottle at a time "
+                         "(one every 500 ms), so above ~450 it starts to miss bottles")
     ap.add_argument("--n", type=int, default=500)
     ap.add_argument("--seed", type=int, default=3030)
     ap.add_argument("--port", type=int, default=5020)
@@ -174,6 +232,8 @@ if __name__ == "__main__":
     ap.add_argument("--video-s", type=float, default=25.0)
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+    if not 1 <= a.n <= MAX_PRODUCTS:
+        ap.error(f"--n must be 1..{MAX_PRODUCTS}")
     r = asyncio.run(main(a))
     print(json.dumps(r, indent=1))
     if a.out:

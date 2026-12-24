@@ -1,9 +1,16 @@
 """Simulated PLC for the vision-plc demo (V4).
 
 A Modbus TCP server (pymodbus, 127.0.0.1:5020) that runs a PLC-style scan loop every 10 ms:
-conveyor + encoder, photo sensor at the camera station, a shift register (FIFO) that keeps the
-OK/NG verdict of every product between camera and pusher, and a reject pusher that fires only
-for NG products when they reach the pusher position. Register map: BANG_THANH_GHI.md.
+conveyor + encoder, photo sensor at the camera station, a shift register (FIFO) of the products
+between camera and pusher, and a reject pusher. Register map: BANG_THANH_GHI.md.
+
+A product enters the FIFO when the photo sensor sees it, together with the encoder value at that
+moment and the verdict "pending". The vision result is matched to it later by product id, so a slow
+result changes nothing about WHERE the product is pushed. What happens to unusual results:
+  * no result by the time the product is at the pusher -> pushed like NG, counted in HR_NO_RESULT too;
+  * result after its product was pushed as no result   -> ignored, no ack, counted in HR_LATE;
+  * second result for the same product                 -> first one kept, acked again, counted in HR_IGNORED;
+  * unknown product id, or no verdict in the message   -> ignored, no ack, counted in HR_IGNORED.
 
 The scan logic (`PlcLogic`) is plain Python with no I/O, so it can be unit-tested
 deterministically; `run_server()` only copies values between the Modbus datastore and the logic.
@@ -21,7 +28,8 @@ from dataclasses import dataclass
 # ---- register map (PDU addresses, see BANG_THANH_GHI.md) ----
 CO_RUN, CO_REJECT_NG, CO_VALID, CO_RESET, CO_PHOTO, CO_PUSHER, CO_READY = range(7)
 HR_VIS_HB, HR_PLC_HB, HR_PID, HR_RESULT, HR_ENC, HR_OK, HR_NG, HR_TOTAL, HR_SHIFT, HR_ACK, HR_FIRE = range(11)
-N_CO, N_HR = 7, 11
+HR_CAM_PID, HR_NO_RESULT, HR_LATE, HR_IGNORED = range(11, 15)      # added 2026-12-23; 0..10 keep their old meaning
+N_CO, N_HR = 7, 15
 RESULT_OK, RESULT_NG = 1, 2
 
 # ---- conveyor timing (in encoder pulses; 1 pulse per 10 ms scan while running) ----
@@ -32,33 +40,71 @@ CAM_FIRST = 50             # encoder value when the first product reaches the ca
 CAM_TO_PUSH = 200          # camera -> pusher distance (pulses) -> 4 products between them
 SENSOR_SCANS = 5           # photo sensor stays on for 5 scans (50 ms) per product
 PUSHER_DWELL = 8           # pusher stays extended for 8 scans (80 ms)
+HISTORY = 64               # products remembered after the pusher, to tell a late or repeated result from an unknown id
 
 
 @dataclass
 class Item:
     pid: int
-    ng: bool
-    at: int                # encoder position where the product reaches the pusher
+    cam_enc: int           # 16-bit encoder value when the photo sensor saw the product
+    ng: bool | None = None # None = no vision result yet
 
 
 class PlcLogic:
-    """One PLC: call scan() every 10 ms. `co` / `hr` are the Modbus coil / holding-register images."""
+    """One PLC: call scan() every 10 ms. `co` / `hr` are the Modbus coil / holding-register images.
+    `max_products`: the simulated infeed stops after this many products (None = endless)."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_products: int | None = None) -> None:
+        self.max_products = max_products
         self.co = [0] * N_CO
         self.hr = [0] * N_HR
+        # (product_id, encoder) at the photo sensor and at every push; for tests and scoring, cleared by a reset
+        self.sensor_log: list[tuple[int, int]] = []
+        self.fire_log: list[tuple[int, int]] = []
         self.reset_state()
-        self.fire_log: list[tuple[int, int]] = []        # (product_id, encoder) for every pusher shot (for tests / logs)
 
     def reset_state(self) -> None:
-        self.enc = 0
-        self.next_cam = CAM_FIRST
+        self.enc = 0                                     # 16-bit, wraps like the register
+        self.to_next = CAM_FIRST                         # pulses until the next product reaches the photo sensor
+        self.arrived = 0
+        self.last_pid = 0                                # 1..65535, then 1 again (0 = no product yet)
         self.sensor_left = 0
         self.pusher_left = 0
         self.queue: deque[Item] = deque()
+        self.passed: deque[Item] = deque(maxlen=HISTORY)
+        self.sensor_log.clear()
+        self.fire_log.clear()
         self.prev_reset = 0
-        for a in (HR_ENC, HR_OK, HR_NG, HR_TOTAL, HR_SHIFT, HR_ACK, HR_FIRE):
+        self.co[CO_VALID] = 0                            # a result written before the reset is not for a new product
+        for a in (HR_ENC, HR_OK, HR_NG, HR_TOTAL, HR_SHIFT, HR_ACK, HR_FIRE,
+                  HR_CAM_PID, HR_NO_RESULT, HR_LATE, HR_IGNORED):
             self.hr[a] = 0
+
+    def _count(self, register: int) -> None:
+        self.hr[register] = (self.hr[register] + 1) & 0xFFFF
+
+    def _latch_result(self) -> None:
+        """Match one vision result (HR_PID, HR_RESULT, CO_REJECT_NG) to its product."""
+        co, hr = self.co, self.hr
+        pid = hr[HR_PID]
+        ng = bool(co[CO_REJECT_NG]) or hr[HR_RESULT] == RESULT_NG
+        if not ng and hr[HR_RESULT] != RESULT_OK:        # neither OK nor NG: not a verdict
+            self._count(HR_IGNORED)
+            return
+        item = next((it for it in self.queue if it.pid == pid), None)
+        if item is not None and item.ng is None:
+            item.ng = ng
+            hr[HR_ACK] = pid
+            return
+        if item is None:                                 # newest first: after the id wrap the latest product counts
+            item = next((it for it in reversed(self.passed) if it.pid == pid), None)
+        if item is not None and item.ng is not None:     # repeated result: keep the first, confirm again
+            hr[HR_ACK] = pid
+            self._count(HR_IGNORED)
+        elif item is not None:                           # already pushed as "no result"
+            self._count(HR_LATE)
+        else:
+            self._count(HR_IGNORED)
 
     def scan(self) -> None:
         co, hr = self.co, self.hr
@@ -72,39 +118,47 @@ class PlcLogic:
 
         # conveyor + photo sensor at the camera station
         if co[CO_RUN]:
-            self.enc += ENC_PER_SCAN
-            if self.enc >= self.next_cam:
+            self.enc = (self.enc + ENC_PER_SCAN) & 0xFFFF
+            self.to_next -= ENC_PER_SCAN
+            if self.to_next <= 0 and (self.max_products is None or self.arrived < self.max_products):
                 self.sensor_left = SENSOR_SCANS
-                self.next_cam += PITCH
+                self.to_next += PITCH
+                self.arrived += 1
+                self.last_pid = self.last_pid % 0xFFFF + 1
+                self.queue.append(Item(self.last_pid, self.enc))
+                self.sensor_log.append((self.last_pid, self.enc))
+                hr[HR_CAM_PID] = self.last_pid
         co[CO_PHOTO] = 1 if self.sensor_left > 0 else 0
         if self.sensor_left > 0:
             self.sensor_left -= 1
-        hr[HR_ENC] = self.enc & 0xFFFF
+        hr[HR_ENC] = self.enc
 
-        # latch the vision verdict into the shift register (handshake, one product per strobe)
-        if co[CO_VALID] and hr[HR_PID] != hr[HR_ACK]:
-            ng = bool(co[CO_REJECT_NG]) or hr[HR_RESULT] == RESULT_NG
-            self.queue.append(Item(hr[HR_PID], ng, self.enc + CAM_TO_PUSH))
-            hr[HR_ACK] = hr[HR_PID]
+        # handshake: one vision result per strobe; the strobe is always cleared
+        if co[CO_VALID]:
+            self._latch_result()
             co[CO_VALID] = 0
 
-        # product reaches the pusher -> reject if NG, count either way
-        while self.queue and self.enc >= self.queue[0].at:
+        # product reaches the pusher -> reject unless the verdict is OK, count either way.
+        # The travelled distance is a 16-bit difference, so it stays right when the encoder wraps.
+        while self.queue and (self.enc - self.queue[0].cam_enc) & 0xFFFF >= CAM_TO_PUSH:
             it = self.queue.popleft()
-            if it.ng:
+            self.passed.append(it)
+            if it.ng is None:                            # fail-safe: an uninspected product is not good
+                self._count(HR_NO_RESULT)
+            if it.ng is None or it.ng:
                 if self.pusher_left == 0:
-                    hr[HR_FIRE] = (hr[HR_FIRE] + 1) & 0xFFFF
+                    self._count(HR_FIRE)
                 self.pusher_left = PUSHER_DWELL
-                hr[HR_NG] = (hr[HR_NG] + 1) & 0xFFFF
+                self._count(HR_NG)
                 self.fire_log.append((it.pid, self.enc))
             else:
-                hr[HR_OK] = (hr[HR_OK] + 1) & 0xFFFF
+                self._count(HR_OK)
             hr[HR_TOTAL] = (hr[HR_OK] + hr[HR_NG]) & 0xFFFF
         co[CO_PUSHER] = 1 if self.pusher_left > 0 else 0
         if self.pusher_left > 0:
             self.pusher_left -= 1
 
-        # NG mask of the products still on the conveyor: bit 0 = newest (camera side)
+        # NG mask of the products still on the conveyor: bit 0 = newest (camera side); a pending product shows 0
         mask = 0
         for i, it in enumerate(reversed(self.queue)):
             if i < 16 and it.ng:
